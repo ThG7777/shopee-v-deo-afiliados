@@ -1,0 +1,277 @@
+import {
+  CATEGORY_KEYWORDS,
+  CATEGORY_SLUGS,
+  MUSIC_TRACKS,
+  TIME_SLOTS,
+  VIDEO_TEMPLATES,
+  computeProductScore,
+  type MusicTrackId,
+  type TimeSlotId,
+  type VideoTemplateId,
+} from "./shopee-types";
+
+const SHOPEE_GRAPHQL_URL = "https://open-api.affiliate.shopee.com.br/graphql";
+
+async function sha256Hex(message: string): Promise<string> {
+  const bytes = new TextEncoder().encode(message);
+  const hashBuffer = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(hashBuffer))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+export async function shopeeGraphQL<T>(query: string, variables?: Record<string, unknown>): Promise<T> {
+  const appId = process.env["SHOPEE_APP_ID"]?.trim();
+  const appSecret = process.env["SHOPEE_APP_SECRET"]?.trim();
+  if (!appId || !appSecret) {
+    throw new Error("Credenciais SHOPEE_APP_ID ou SHOPEE_APP_SECRET não configuradas.");
+  }
+
+  const timestamp = Math.floor(Date.now() / 1000);
+  const payload = JSON.stringify(variables ? { query, variables } : { query });
+  const signature = await sha256Hex(`${appId}${timestamp}${payload}${appSecret}`);
+
+  const response = await fetch(SHOPEE_GRAPHQL_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `SHA256 Credential=${appId}, Timestamp=${timestamp}, Signature=${signature}`,
+    },
+    body: payload,
+  });
+
+  if (!response.ok) {
+    const text = await response.text().catch(() => "");
+    throw new Error(`Shopee API respondeu HTTP ${response.status}: ${text.slice(0, 200)}`);
+  }
+
+  const json = (await response.json()) as { data?: T; errors?: Array<{ message?: string }> };
+  if (json.errors && json.errors.length > 0) {
+    const msg = json.errors.map((e) => e.message ?? "Erro GraphQL").join("; ");
+    throw new Error(`Erro na API da Shopee: ${msg}`);
+  }
+  if (!json.data) {
+    throw new Error("Resposta vazia da API de Afiliados da Shopee.");
+  }
+  return json.data;
+}
+
+export interface ShopeeProductNode {
+  itemId: string;
+  shopId: string;
+  productName: string;
+  priceMin: number;
+  priceMax: number;
+  commissionRate: number;
+  commission: number;
+  sales: number;
+  ratingStar: number;
+  imageUrl: string;
+  productLink: string;
+  offerLink: string;
+  category: string;
+}
+
+const PRODUCT_OFFER_QUERY = `
+query ProductOfferV2($keyword: String, $sortType: Int, $page: Int, $limit: Int) {
+  productOfferV2(keyword: $keyword, sortType: $sortType, page: $page, limit: $limit) {
+    nodes {
+      itemId
+      shopId
+      productName
+      priceMin
+      priceMax
+      commissionRate
+      commission
+      sales
+      ratingStar
+      imageUrl
+      productLink
+      offerLink
+    }
+  }
+}
+`;
+
+export async function fetchShopeeCategoryProducts(category: string, limit = 30): Promise<ShopeeProductNode[]> {
+  const keywords = CATEGORY_KEYWORDS[category] ?? [category];
+  const keyword = keywords[Math.floor(Math.random() * keywords.length)] ?? category;
+
+  const data = await shopeeGraphQL<{
+    productOfferV2?: {
+      nodes?: Array<Record<string, unknown>>;
+    };
+  }>(PRODUCT_OFFER_QUERY, {
+    keyword,
+    sortType: 2,
+    page: 1,
+    limit,
+  });
+
+  const nodes = data.productOfferV2?.nodes ?? [];
+  return nodes
+    .map((n) => {
+      const priceMin = Number(n["priceMin"] ?? 0);
+      const priceMax = Number(n["priceMax"] ?? priceMin);
+      const commissionRate = Number(n["commissionRate"] ?? 0);
+      const commission = Number(n["commission"] ?? priceMin * commissionRate);
+      return {
+        itemId: String(n["itemId"] ?? ""),
+        shopId: String(n["shopId"] ?? ""),
+        productName: String(n["productName"] ?? "").trim(),
+        priceMin,
+        priceMax,
+        commissionRate,
+        commission,
+        sales: Number(n["sales"] ?? 0),
+        ratingStar: Number(n["ratingStar"] ?? 0),
+        imageUrl: String(n["imageUrl"] ?? ""),
+        productLink: String(n["productLink"] ?? ""),
+        offerLink: String(n["offerLink"] ?? ""),
+        category,
+      };
+    })
+    .filter((p) => p.itemId.length > 0 && p.productName.length > 0 && p.priceMin > 0);
+}
+
+const SHORT_LINK_MUTATION = `
+mutation GenerateShortLink($originUrl: String!, $subIds: [String!]) {
+  generateShortLink(input: { originUrl: $originUrl, subIds: $subIds }) {
+    shortLink
+  }
+}
+`;
+
+export async function createAffiliateShortLink(
+  originUrl: string,
+  subIds: [string, string, string, string],
+): Promise<string> {
+  try {
+    const data = await shopeeGraphQL<{ generateShortLink?: { shortLink?: string } }>(
+      SHORT_LINK_MUTATION,
+      { originUrl, subIds },
+    );
+    return data.generateShortLink?.shortLink || originUrl;
+  } catch {
+    return originUrl;
+  }
+}
+
+export interface ShopeeConversionNode {
+  conversionId: string;
+  purchaseTime: number;
+  conversionStatus: string;
+  orderAmount: number;
+  netCommission: number;
+  subIds: string[];
+  itemId: string;
+  productName: string;
+}
+
+const CONVERSION_REPORT_QUERY = `
+query ConversionReport($purchaseTimeStart: Int64, $purchaseTimeEnd: Int64, $limit: Int) {
+  conversionReport(purchaseTimeStart: $purchaseTimeStart, purchaseTimeEnd: $purchaseTimeEnd, limit: $limit) {
+    nodes {
+      conversionId
+      purchaseTime
+      conversionStatus
+      netCommission
+      totalCommission
+      utmContent
+      orders {
+        orderId
+        orderStatus
+        items {
+          itemId
+          itemName
+          actualAmount
+        }
+      }
+    }
+  }
+}
+`;
+
+export async function fetchShopeeConversions(daysBack = 30): Promise<ShopeeConversionNode[]> {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const startSec = nowSec - daysBack * 86400;
+
+  const data = await shopeeGraphQL<{
+    conversionReport?: {
+      nodes?: Array<Record<string, unknown>>;
+    };
+  }>(CONVERSION_REPORT_QUERY, {
+    purchaseTimeStart: startSec,
+    purchaseTimeEnd: nowSec,
+    limit: 100,
+  });
+
+  const nodes = data.conversionReport?.nodes ?? [];
+  return nodes.map((n) => {
+    const utmContent = String(n["utmContent"] ?? "");
+    const subIds = utmContent.split("-").filter(Boolean);
+    const orders = Array.isArray(n["orders"]) ? (n["orders"] as Array<Record<string, unknown>>) : [];
+    const firstOrder = orders[0];
+    const items = firstOrder && Array.isArray(firstOrder["items"])
+      ? (firstOrder["items"] as Array<Record<string, unknown>>)
+      : [];
+    const firstItem = items[0];
+    const orderAmount = items.reduce((sum, item) => sum + Number(item["actualAmount"] ?? 0), 0);
+
+    return {
+      conversionId: String(n["conversionId"] ?? ""),
+      purchaseTime: Number(n["purchaseTime"] ?? nowSec),
+      conversionStatus: String(n["conversionStatus"] ?? "PENDING"),
+      orderAmount,
+      netCommission: Number(n["netCommission"] ?? n["totalCommission"] ?? 0),
+      subIds,
+      itemId: String(firstItem?.["itemId"] ?? subIds[3] ?? ""),
+      productName: String(firstItem?.["itemName"] ?? "Produto Shopee"),
+    };
+  }).filter((c) => c.conversionId.length > 0);
+}
+
+export function buildBenefitsAndCopy(product: ShopeeProductNode, isTrending: boolean) {
+  const shortTitle = product.productName.length > 52
+    ? `${product.productName.slice(0, 49).trim()}...`
+    : product.productName;
+  const priceText = `R$ ${product.priceMin.toFixed(2).replace(".", ",")}`;
+  const benefits = [
+    `Nota ${product.ratingStar.toFixed(1)}★ com +${product.sales.toLocaleString("pt-BR")} vendas`,
+    isTrending ? "Em alta na Shopee hoje" : `Achado em ${product.category}`,
+    `Sai por apenas ${priceText}`,
+  ];
+
+  const caption = isTrending
+    ? `Esse achado de ${product.category} está bombando hoje! ${shortTitle} por ${priceText}. Link do produto marcado aqui no vídeo!`
+    : `Achadinho aprovado com nota ${product.ratingStar.toFixed(1)}★: ${shortTitle} por ${priceText}. Confira o produto vinculado abaixo!`;
+
+  const slug = CATEGORY_SLUGS[product.category] ?? "achados";
+  const hashtags = `#achadinhosshopee #shopeevideo #${slug} #promocaoshopee #achadosdodia #ofertashopee`;
+
+  return { benefits, caption, hashtags };
+}
+
+export function assignSlotAndTemplate(index: number): {
+  video_template: VideoTemplateId;
+  music_track: MusicTrackId;
+  suggested_slot: TimeSlotId;
+  suggested_time: string;
+} {
+  const template = VIDEO_TEMPLATES[index % VIDEO_TEMPLATES.length] ?? VIDEO_TEMPLATES[0];
+  const track = MUSIC_TRACKS[index % MUSIC_TRACKS.length] ?? MUSIC_TRACKS[0];
+  const slot = TIME_SLOTS[index % TIME_SLOTS.length] ?? TIME_SLOTS[0];
+  const slotOccurrence = Math.floor(index / TIME_SLOTS.length);
+  const suggested_time = slot.times[slotOccurrence % slot.times.length] ?? slot.times[0];
+
+  return {
+    video_template: template.id,
+    music_track: track.id,
+    suggested_slot: slot.id,
+    suggested_time,
+  };
+}
+
+export function scoreCandidate(product: ShopeeProductNode): number {
+  return computeProductScore(product.priceMin, product.commissionRate, product.sales, product.ratingStar);
+}
