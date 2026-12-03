@@ -20,7 +20,7 @@ async function sha256Hex(message: string): Promise<string> {
     .join("");
 }
 
-export async function shopeeGraphQL<T>(query: string, variables?: Record<string, unknown>): Promise<T> {
+export async function shopeeGraphQL<T>(query: string): Promise<T> {
   const appId = process.env["SHOPEE_APP_ID"]?.trim();
   const appSecret = process.env["SHOPEE_APP_SECRET"]?.trim();
   if (!appId || !appSecret) {
@@ -28,7 +28,7 @@ export async function shopeeGraphQL<T>(query: string, variables?: Record<string,
   }
 
   const timestamp = Math.floor(Date.now() / 1000);
-  const payload = JSON.stringify(variables ? { query, variables } : { query });
+  const payload = JSON.stringify({ query });
   const signature = await sha256Hex(`${appId}${timestamp}${payload}${appSecret}`);
 
   const response = await fetch(SHOPEE_GRAPHQL_URL, {
@@ -72,9 +72,10 @@ export interface ShopeeProductNode {
   category: string;
 }
 
-const PRODUCT_OFFER_QUERY = `
-query ProductOfferV2($keyword: String, $sortType: Int, $page: Int, $limit: Int) {
-  productOfferV2(keyword: $keyword, sortType: $sortType, page: $page, limit: $limit) {
+function productOfferQuery(keyword: string, limit: number): string {
+  return `
+query ProductOfferV2 {
+  productOfferV2(keyword: ${JSON.stringify(keyword)}, sortType: 2, page: 1, limit: ${limit}) {
     nodes {
       itemId
       shopId
@@ -92,6 +93,7 @@ query ProductOfferV2($keyword: String, $sortType: Int, $page: Int, $limit: Int) 
   }
 }
 `;
+}
 
 export async function fetchShopeeCategoryProducts(category: string, limit = 30): Promise<ShopeeProductNode[]> {
   const keywords = CATEGORY_KEYWORDS[category] ?? [category];
@@ -101,12 +103,7 @@ export async function fetchShopeeCategoryProducts(category: string, limit = 30):
     productOfferV2?: {
       nodes?: Array<Record<string, unknown>>;
     };
-  }>(PRODUCT_OFFER_QUERY, {
-    keyword,
-    sortType: 2,
-    page: 1,
-    limit,
-  });
+  }>(productOfferQuery(keyword, limit));
 
   const nodes = data.productOfferV2?.nodes ?? [];
   return nodes
@@ -134,13 +131,15 @@ export async function fetchShopeeCategoryProducts(category: string, limit = 30):
     .filter((p) => p.itemId.length > 0 && p.productName.length > 0 && p.priceMin > 0);
 }
 
-const SHORT_LINK_MUTATION = `
-mutation GenerateShortLink($originUrl: String!, $subIds: [String!]) {
-  generateShortLink(input: { originUrl: $originUrl, subIds: $subIds }) {
+function shortLinkMutation(originUrl: string, subIds: string[]): string {
+  return `
+mutation GenerateShortLink {
+  generateShortLink(input: { originUrl: ${JSON.stringify(originUrl)}, subIds: ${JSON.stringify(subIds)} }) {
     shortLink
   }
 }
 `;
+}
 
 export async function createAffiliateShortLink(
   originUrl: string,
@@ -148,8 +147,7 @@ export async function createAffiliateShortLink(
 ): Promise<string> {
   try {
     const data = await shopeeGraphQL<{ generateShortLink?: { shortLink?: string } }>(
-      SHORT_LINK_MUTATION,
-      { originUrl, subIds },
+      shortLinkMutation(originUrl, subIds),
     );
     return data.generateShortLink?.shortLink || originUrl;
   } catch {
@@ -168,9 +166,10 @@ export interface ShopeeConversionNode {
   productName: string;
 }
 
-const CONVERSION_REPORT_QUERY = `
-query ConversionReport($purchaseTimeStart: Int64, $purchaseTimeEnd: Int64, $limit: Int) {
-  conversionReport(purchaseTimeStart: $purchaseTimeStart, purchaseTimeEnd: $purchaseTimeEnd, limit: $limit) {
+function conversionReportQuery(startSec: number, nowSec: number): string {
+  return `
+query ConversionReport {
+  conversionReport(purchaseTimeStart: ${startSec}, purchaseTimeEnd: ${nowSec}, limit: 100) {
     nodes {
       conversionId
       purchaseTime
@@ -191,6 +190,7 @@ query ConversionReport($purchaseTimeStart: Int64, $purchaseTimeEnd: Int64, $limi
   }
 }
 `;
+}
 
 export async function fetchShopeeConversions(daysBack = 30): Promise<ShopeeConversionNode[]> {
   const nowSec = Math.floor(Date.now() / 1000);
@@ -200,11 +200,7 @@ export async function fetchShopeeConversions(daysBack = 30): Promise<ShopeeConve
     conversionReport?: {
       nodes?: Array<Record<string, unknown>>;
     };
-  }>(CONVERSION_REPORT_QUERY, {
-    purchaseTimeStart: startSec,
-    purchaseTimeEnd: nowSec,
-    limit: 100,
-  });
+  }>(conversionReportQuery(startSec, nowSec));
 
   const nodes = data.conversionReport?.nodes ?? [];
   return nodes.map((n) => {

@@ -28,3 +28,5 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+- Send Shopee GraphQL arguments inline, escaping strings with JSON.stringify, and sign the exact request body; this API rejects variable-based product queries.
