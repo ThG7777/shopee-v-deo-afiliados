@@ -30,3 +30,4 @@ use the editor.
 <!-- LOVABLE:END -->
 
 - Send Shopee GraphQL arguments inline, escaping strings with JSON.stringify, and sign the exact request body; this API rejects variable-based product queries.
+- Strip hyphens from outbound Shopee sub-IDs and restore template IDs when importing conversions; Shopee rejects hyphenated tracking values.

@@ -97,15 +97,25 @@ query ProductOfferV2 {
 
 export async function fetchShopeeCategoryProducts(category: string, limit = 30): Promise<ShopeeProductNode[]> {
   const keywords = CATEGORY_KEYWORDS[category] ?? [category];
-  const keyword = keywords[Math.floor(Math.random() * keywords.length)] ?? category;
-
-  const data = await shopeeGraphQL<{
-    productOfferV2?: {
-      nodes?: Array<Record<string, unknown>>;
-    };
-  }>(productOfferQuery(keyword, limit));
-
-  const nodes = data.productOfferV2?.nodes ?? [];
+  const startIndex = Math.floor(Math.random() * keywords.length);
+  const orderedKeywords = [...keywords.slice(startIndex), ...keywords.slice(0, startIndex)];
+  let nodes: Array<Record<string, unknown>> = [];
+  let lastError: unknown;
+  for (const keyword of orderedKeywords) {
+    try {
+      const data = await shopeeGraphQL<{
+        productOfferV2?: { nodes?: Array<Record<string, unknown>> };
+      }>(productOfferQuery(keyword, limit));
+      nodes = data.productOfferV2?.nodes ?? [];
+      if (nodes.length > 0) break;
+    } catch (error) {
+      // Shopee returns 10000 for some keywords; keep the category intact
+      // and try its other configured terms. Do not mask auth/network errors.
+      if (!(error instanceof Error) || !error.message.includes("[10000]")) throw error;
+      lastError = error;
+    }
+  }
+  if (nodes.length === 0 && lastError) throw lastError;
   return nodes
     .map((n) => {
       const priceMin = Number(n["priceMin"] ?? 0);
@@ -132,9 +142,10 @@ export async function fetchShopeeCategoryProducts(category: string, limit = 30):
 }
 
 function shortLinkMutation(originUrl: string, subIds: string[]): string {
+  const trackingIds = subIds.map((id) => id.replace(/-/g, ""));
   return `
 mutation GenerateShortLink {
-  generateShortLink(input: { originUrl: ${JSON.stringify(originUrl)}, subIds: ${JSON.stringify(subIds)} }) {
+  generateShortLink(input: { originUrl: ${JSON.stringify(originUrl)}, subIds: ${JSON.stringify(trackingIds)} }) {
     shortLink
   }
 }
@@ -206,6 +217,8 @@ export async function fetchShopeeConversions(daysBack = 30): Promise<ShopeeConve
   return nodes.map((n) => {
     const utmContent = String(n["utmContent"] ?? "");
     const subIds = utmContent.split("-").filter(Boolean);
+    const template = VIDEO_TEMPLATES.find((t) => t.id.replace(/-/g, "") === subIds[1]);
+    if (template) subIds[1] = template.id;
     const orders = Array.isArray(n["orders"]) ? (n["orders"] as Array<Record<string, unknown>>) : [];
     const firstOrder = orders[0];
     const items = firstOrder && Array.isArray(firstOrder["items"])

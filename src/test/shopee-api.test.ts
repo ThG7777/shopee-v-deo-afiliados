@@ -31,6 +31,7 @@ describe("Shopee inline GraphQL requests", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
+    vi.restoreAllMocks();
     vi.useRealTimers();
   });
 
@@ -54,7 +55,22 @@ describe("Shopee inline GraphQL requests", () => {
     const url = "https://shopee.com.br/product/456/123";
     const ids: [string, string, string, string] = ["casa", "zoom-dinamico", "manha", "123"];
     expect(await createAffiliateShortLink(url, ids)).toBe("https://s.shopee.com.br/test");
-    expect(query()).toContain(`originUrl: ${JSON.stringify(url)}, subIds: ${JSON.stringify(ids)}`);
+    expect(query()).toContain(`originUrl: ${JSON.stringify(url)}, subIds: ${JSON.stringify(["casa", "zoomdinamico", "manha", "123"])}`);
+  });
+
+  it("tries another term in the same category after Shopee error 10000", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ errors: [{ message: "error [10000]: System Error" }] }));
+    const products = await fetchShopeeCategoryProducts("Casa/Decoração");
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(query()).toContain('keyword: "luminaria led casa"');
+    expect(products[0]?.category).toBe("Casa/Decoração");
+  });
+
+  it("does not retry or hide authentication failures", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(new Response("Unauthorized", { status: 401 }));
+    await expect(fetchShopeeCategoryProducts("Casa/Decoração")).rejects.toThrow("HTTP 401");
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it("requests the last 30 days of conversions using inline timestamps", async () => {
@@ -63,5 +79,14 @@ describe("Shopee inline GraphQL requests", () => {
     const now = Math.floor(Date.now() / 1000);
     expect(await fetchShopeeConversions(30)).toEqual([]);
     expect(query()).toContain(`purchaseTimeStart: ${now - 30 * 86400}, purchaseTimeEnd: ${now}, limit: 100`);
+  });
+
+  it("maps Shopee-compatible tracking IDs back to the video template", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ data: { conversionReport: { nodes: [
+      { conversionId: "order-1", utmContent: "casa-zoomdinamico-manha-123", orders: [] },
+    ] } } }));
+    const conversions = await fetchShopeeConversions();
+    expect(conversions[0]?.subIds).toEqual(["casa", "zoom-dinamico", "manha", "123"]);
+    expect(conversions[0]?.itemId).toBe("123");
   });
 });
