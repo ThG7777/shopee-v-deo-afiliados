@@ -9,13 +9,13 @@ export const DEFAULT_CATEGORY_MIX: Record<string, number> = {
 };
 
 export const CATEGORY_KEYWORDS: Record<string, string[]> = {
-  "Casa/Decoração": ["organizador cozinha", "luminaria led casa", "decoracao casa"],
-  "Eletrodomésticos": ["mini processador", "air fryer acessorio", "cafeteira portatil"],
-  "Beleza": ["skincare serum", "escova secadora", "maquiagem kit"],
-  "Moda Feminina": ["vestido feminino", "bolsa feminina", "conjunto feminino"],
-  "Pet": ["brinquedo cachorro", "fonte agua gato", "cama pet"],
-  "Auto/Moto": ["suporte celular carro", "aspirador portatil carro", "led automotivo"],
-  "Saúde": ["massageador portatil", "garrafa termica", "postura corretor"],
+  "Casa/Decoração": ["organizador cozinha", "luminaria led casa", "decoracao casa", "ventilador portatil", "organizador gaveta", "tapete cozinha", "caixa organizadora", "umidificador ambiente"],
+  "Eletrodomésticos": ["mini processador", "air fryer acessorio", "cafeteira portatil", "ventilador mesa", "liquidificador portatil", "aspirador robo", "sanduicheira eletrica", "chaleira eletrica"],
+  "Beleza": ["skincare serum", "escova secadora", "maquiagem kit", "protetor solar facial", "oleo corporal", "mascara capilar", "depilador eletrico", "perfume feminino"],
+  "Moda Feminina": ["vestido feminino", "bolsa feminina", "conjunto feminino", "biquini feminino", "sandalia feminina", "oculos sol feminino", "mochila feminina", "pijama feminino"],
+  "Pet": ["brinquedo cachorro", "fonte agua gato", "cama pet", "tapete higienico cachorro", "comedouro pet", "coleira cachorro", "arranhador gato", "shampoo pet"],
+  "Auto/Moto": ["suporte celular carro", "aspirador portatil carro", "led automotivo", "capa banco carro", "carregador veicular", "organizador porta malas", "capacete moto", "luva moto"],
+  "Saúde": ["massageador portatil", "garrafa termica", "postura corretor", "protetor solar corporal", "repelente eletrico", "termometro digital", "joelheira compressao", "escova eletrica dental"],
 };
 
 export const CATEGORY_SLUGS: Record<string, string> = {
@@ -99,11 +99,79 @@ export interface QueueItemDTO {
   posted_at: string | null;
 }
 
-export function computeProductScore(price: number, commissionRate: number, sales: number, ratingStar: number): number {
-  const estRevenue = price * commissionRate;
-  const salesFactor = Math.log10(Math.max(sales, 1) + 1);
-  const ratingBonus = Math.max(0, ratingStar - 4.5) * 10;
-  return Number((estRevenue * (1 + salesFactor) + ratingBonus).toFixed(2));
+export function isBaitPrice(priceMin: number, priceMax: number): boolean {
+  // Variação barata de anúncio: preço anunciado no vídeo não representa o produto.
+  return priceMin > 0 && priceMax > priceMin * 3;
+}
+
+export function computeProductScore(
+  price: number,
+  commissionRate: number,
+  sales: number,
+  ratingStar: number,
+  velocityPerDay = 0,
+  conversionBonus = 0,
+): number {
+  const salesScore = Math.min(35, (Math.log10(Math.max(sales, 0) + 1) / 5) * 35);
+  const estCommission = Math.max(0, price * commissionRate);
+  const commissionScore = Math.min(25, Math.log10(1 + estCommission) * 18);
+  const ratingScore = Math.min(10, Math.max(0, ratingStar - 4.5) * 20);
+  const priceScore = price >= 20 && price <= 80 ? 15 : price > 80 && price <= 120 ? 10 : price > 120 ? 6 : 8;
+  const velocityScore = Math.min(15, Math.log10(1 + Math.max(0, velocityPerDay)) * 8);
+  const bonus = Math.min(10, Math.max(0, conversionBonus));
+  return Number((salesScore + commissionScore + ratingScore + priceScore + velocityScore + bonus).toFixed(2));
+}
+
+export interface SelectableCandidate {
+  itemId: string;
+  shopId: string;
+  category: string;
+  score: number;
+  velocityPerDay: number;
+  newSales: number;
+}
+
+export function selectDailyCandidates<T extends SelectableCandidate>(
+  eligible: T[],
+  categories: Array<[string, number]>,
+  dailyTotal: number,
+  trendingCount: number,
+  maxPerShop = 2,
+): Array<{ product: T; selection_type: "score" | "trending" }> {
+  const selected: Array<{ product: T; selection_type: "score" | "trending" }> = [];
+  const picked = new Set<string>();
+  const shopCount = new Map<string, number>();
+  const tryPick = (p: T, type: "score" | "trending", respectShopLimit: boolean) => {
+    if (picked.has(p.itemId) || selected.length >= dailyTotal) return false;
+    if (respectShopLimit && (shopCount.get(p.shopId) ?? 0) >= maxPerShop) return false;
+    picked.add(p.itemId);
+    shopCount.set(p.shopId, (shopCount.get(p.shopId) ?? 0) + 1);
+    selected.push({ product: p, selection_type: type });
+    return true;
+  };
+  const trending = eligible
+    .filter((p) => p.newSales >= 10 && p.velocityPerDay >= 5)
+    .sort((a, b) => b.velocityPerDay - a.velocityPerDay || b.score - a.score);
+  for (const p of trending) {
+    if (selected.length >= trendingCount) break;
+    tryPick(p, "trending", true);
+  }
+  const byScore = (list: T[]) => [...list].sort((a, b) => b.score - a.score);
+  for (const respect of [true, false]) {
+    for (const [category, quota] of categories) {
+      let taken = selected.filter((s) => s.product.category === category).length;
+      for (const p of byScore(eligible.filter((e) => e.category === category))) {
+        if (taken >= quota || selected.length >= dailyTotal) break;
+        if (tryPick(p, "score", respect)) taken++;
+      }
+    }
+    for (const p of byScore(eligible)) {
+      if (selected.length >= dailyTotal) break;
+      tryPick(p, "score", respect);
+    }
+    if (selected.length >= dailyTotal) break;
+  }
+  return selected;
 }
 
 export function formatBRL(value: number): string {

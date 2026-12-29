@@ -5,6 +5,8 @@ import type { Database } from "@/integrations/supabase/types";
 import {
   CATEGORY_SLUGS,
   DEFAULT_CATEGORY_MIX,
+  isBaitPrice,
+  selectDailyCandidates,
   type QueueItemDTO,
   type SelectionRulesDTO,
 } from "./shopee-types";
@@ -190,43 +192,62 @@ export const generateDailyQueue = createServerFn({ method: "POST" })
       .eq("user_id", context.userId)
       .lt("snapshot_date", today)
       .order("snapshot_date", { ascending: false })
-      .limit(500);
+      .limit(3000);
 
-    const prevSalesMap = new Map<string, number>();
+    const prevSalesMap = new Map<string, { sales: number; date: string }>();
     for (const snap of prevSnapshots ?? []) {
       if (!prevSalesMap.has(snap.item_id)) {
-        prevSalesMap.set(snap.item_id, snap.sales);
+        prevSalesMap.set(snap.item_id, { sales: snap.sales, date: snap.snapshot_date });
       }
+    }
+
+    // Bônus por categoria com conversão recente (sem migração: usa conversion_reports).
+    const conversionBonusByCategory = new Map<string, number>();
+    const since = new Date(Date.now() - 30 * 86400_000).toISOString();
+    const { data: recentConversions } = await context.supabase
+      .from("conversion_reports")
+      .select("category")
+      .eq("user_id", context.userId)
+      .gte("purchase_time", since)
+      .limit(500);
+    for (const row of recentConversions ?? []) {
+      conversionBonusByCategory.set(row.category, Math.min(8, (conversionBonusByCategory.get(row.category) ?? 0) + 2));
     }
 
     const categories = Object.entries(rules.category_mix).filter(([, qty]) => qty > 0);
     const fetchedByCategory = await Promise.all(
       categories.map(async ([category]) => {
-        const products = await fetchShopeeCategoryProducts(category, 30);
+        const products = await fetchShopeeCategoryProducts(category);
         return { category, products };
       }),
     );
 
-    const allCandidates: Array<ShopeeProductNode & { score: number; velocity: number }> = [];
+    const allCandidates: Array<ShopeeProductNode & { score: number; velocity: number; velocityPerDay: number; newSales: number }> = [];
     const seenIds = new Set<string>();
 
     for (const { products } of fetchedByCategory) {
       for (const p of products) {
         if (seenIds.has(p.itemId)) continue;
         seenIds.add(p.itemId);
-        const prevSales = prevSalesMap.get(p.itemId);
-        const velocity = prevSales !== undefined ? Math.max(0, p.sales - prevSales) : 0;
+        const prev = prevSalesMap.get(p.itemId);
+        const newSales = prev ? Math.max(0, p.sales - prev.sales) : 0;
+        const days = prev
+          ? Math.max(1, Math.round((Date.parse(today) - Date.parse(prev.date)) / 86400_000))
+          : 1;
+        const velocityPerDay = prev ? newSales / days : 0;
         allCandidates.push({
           ...p,
-          score: scoreCandidate(p),
-          velocity,
+          score: scoreCandidate(p, velocityPerDay, conversionBonusByCategory.get(p.category) ?? 0),
+          velocity: velocityPerDay,
+          velocityPerDay,
+          newSales,
         });
       }
     }
 
-    if (allCandidates.length > 0) {
+    for (let i = 0; i < allCandidates.length; i += 500) {
       await context.supabase.from("product_snapshots").upsert(
-        allCandidates.map((p) => ({
+        allCandidates.slice(i, i + 500).map((p) => ({
           user_id: context.userId,
           snapshot_date: today,
           item_id: p.itemId,
@@ -251,46 +272,11 @@ export const generateDailyQueue = createServerFn({ method: "POST" })
         !excludedIds.has(p.itemId) &&
         p.priceMin >= rules.min_price &&
         p.priceMin <= rules.max_price &&
-        p.ratingStar >= rules.min_rating,
+        p.ratingStar >= rules.min_rating &&
+        !isBaitPrice(p.priceMin, p.priceMax),
     );
 
-    const selected: Array<{ product: (typeof eligible)[number]; selection_type: "score" | "trending" }> = [];
-    const pickedIds = new Set<string>();
-
-    const trendingPool = [...eligible].sort((a, b) => {
-      if (b.velocity !== a.velocity) return b.velocity - a.velocity;
-      return b.sales - a.sales;
-    });
-
-    for (const p of trendingPool) {
-      if (selected.length >= rules.trending_count) break;
-      pickedIds.add(p.itemId);
-      selected.push({ product: p, selection_type: "trending" });
-    }
-
-    for (const [category, quota] of categories) {
-      const catPool = eligible
-        .filter((p) => p.category === category && !pickedIds.has(p.itemId))
-        .sort((a, b) => b.score - a.score);
-      let taken = 0;
-      for (const p of catPool) {
-        if (taken >= quota || selected.length >= rules.daily_total) break;
-        pickedIds.add(p.itemId);
-        selected.push({ product: p, selection_type: "score" });
-        taken++;
-      }
-    }
-
-    if (selected.length < rules.daily_total) {
-      const remaining = eligible
-        .filter((p) => !pickedIds.has(p.itemId))
-        .sort((a, b) => b.score - a.score);
-      for (const p of remaining) {
-        if (selected.length >= rules.daily_total) break;
-        pickedIds.add(p.itemId);
-        selected.push({ product: p, selection_type: "score" });
-      }
-    }
+    const selected = selectDailyCandidates(eligible, categories, rules.daily_total, rules.trending_count, 2);
 
     const rowsToInsert = await Promise.all(
       selected.map(async ({ product, selection_type }, index) => {
@@ -434,7 +420,7 @@ export const getConversionStats = createServerFn({ method: "GET" })
       .select("*")
       .eq("user_id", context.userId)
       .order("purchase_time", { ascending: false })
-      .limit(500);
+      .limit(3000);
 
     if (error) throw new Error(error.message);
     const list = rows ?? [];

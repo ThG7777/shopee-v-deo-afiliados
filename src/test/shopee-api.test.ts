@@ -59,11 +59,10 @@ describe("Shopee inline GraphQL requests", () => {
   });
 
   it("tries another term in the same category after Shopee error 10000", async () => {
-    vi.spyOn(Math, "random").mockReturnValue(0);
     vi.mocked(fetch).mockResolvedValueOnce(Response.json({ errors: [{ message: "error [10000]: System Error" }] }));
     const products = await fetchShopeeCategoryProducts("Casa/Decoração");
-    expect(fetch).toHaveBeenCalledTimes(2);
-    expect(query()).toContain('keyword: "luminaria led casa"');
+    expect(fetch).toHaveBeenCalledTimes(8);
+    expect(requests.join(" ")).toContain("luminaria led casa");
     expect(products[0]?.category).toBe("Casa/Decoração");
   });
 
@@ -88,5 +87,32 @@ describe("Shopee inline GraphQL requests", () => {
     const conversions = await fetchShopeeConversions();
     expect(conversions[0]?.subIds).toEqual(["casa", "zoom-dinamico", "manha", "123"]);
     expect(conversions[0]?.itemId).toBe("123");
+  });
+});
+import { computeProductScore, isBaitPrice, selectDailyCandidates } from "../lib/shopee-types";
+
+describe("seleção de produtos", () => {
+  it("pontuação premia venda e faixa de preço, não só preço alto", () => {
+    const baratoVende = computeProductScore(40, 0.1, 20000, 4.9);
+    const caroParado = computeProductScore(150, 0.1, 50, 4.9);
+    expect(baratoVende).toBeGreaterThan(caroParado);
+    expect(computeProductScore(40, 0.1, 20000, 4.9, 100)).toBeGreaterThan(baratoVende);
+  });
+
+  it("anti-isca descarta variação muito mais cara que o preço mínimo", () => {
+    expect(isBaitPrice(10, 90)).toBe(true);
+    expect(isBaitPrice(40, 60)).toBe(false);
+  });
+
+  it("limita 2 por loja e não força trending parado", () => {
+    const mk = (id: string, shop: string, score: number, vel = 0, novas = 0) => ({
+      itemId: id, shopId: shop, category: "Casa/Decoração", score, velocityPerDay: vel, newSales: novas,
+    });
+    const pool = [mk("1", "a", 90), mk("2", "a", 89), mk("3", "a", 88), mk("4", "b", 80), mk("5", "c", 70, 20, 40)];
+    const sel = selectDailyCandidates(pool, [["Casa/Decoração", 5]], 4, 1, 2);
+    expect(sel.filter((x) => x.product.shopId === "a")).toHaveLength(2);
+    expect(sel.find((x) => x.selection_type === "trending")?.product.itemId).toBe("5");
+    const semAlta = selectDailyCandidates(pool.slice(0, 4), [["Casa/Decoração", 5]], 3, 2, 2);
+    expect(semAlta.every((x) => x.selection_type === "score")).toBe(true);
   });
 });

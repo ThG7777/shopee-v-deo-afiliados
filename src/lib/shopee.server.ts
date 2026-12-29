@@ -72,10 +72,10 @@ export interface ShopeeProductNode {
   category: string;
 }
 
-function productOfferQuery(keyword: string, limit: number): string {
+function productOfferQuery(keyword: string, limit: number, page = 1): string {
   return `
 query ProductOfferV2 {
-  productOfferV2(keyword: ${JSON.stringify(keyword)}, sortType: 2, page: 1, limit: ${limit}) {
+  productOfferV2(keyword: ${JSON.stringify(keyword)}, sortType: 2, page: ${page}, limit: ${limit}) {
     nodes {
       itemId
       shopId
@@ -95,50 +95,57 @@ query ProductOfferV2 {
 `;
 }
 
-export async function fetchShopeeCategoryProducts(category: string, limit = 30): Promise<ShopeeProductNode[]> {
+export async function fetchShopeeCategoryProducts(category: string, limit = 20): Promise<ShopeeProductNode[]> {
   const keywords = CATEGORY_KEYWORDS[category] ?? [category];
-  const startIndex = Math.floor(Math.random() * keywords.length);
-  const orderedKeywords = [...keywords.slice(startIndex), ...keywords.slice(0, startIndex)];
-  let nodes: Array<Record<string, unknown>> = [];
+  const byId = new Map<string, ShopeeProductNode>();
   let lastError: unknown;
-  for (const keyword of orderedKeywords) {
-    try {
-      const data = await shopeeGraphQL<{
-        productOfferV2?: { nodes?: Array<Record<string, unknown>> };
-      }>(productOfferQuery(keyword, limit));
-      nodes = data.productOfferV2?.nodes ?? [];
-      if (nodes.length > 0) break;
-    } catch (error) {
-      // Shopee returns 10000 for some keywords; keep the category intact
-      // and try its other configured terms. Do not mask auth/network errors.
-      if (!(error instanceof Error) || !error.message.includes("[10000]")) throw error;
-      lastError = error;
+  let successes = 0;
+  // Termos em sequência dentro da categoria (categorias já rodam em paralelo):
+  // paralelismo moderado para não estourar o limite da API.
+  for (const keyword of keywords) {
+    for (const page of [1, 2]) {
+      let nodes: Array<Record<string, unknown>>;
+      try {
+        const data = await shopeeGraphQL<{
+          productOfferV2?: { nodes?: Array<Record<string, unknown>> };
+        }>(productOfferQuery(keyword, limit, page));
+        nodes = data.productOfferV2?.nodes ?? [];
+        successes++;
+      } catch (error) {
+        // Shopee returns 10000 for some keywords; skip that term/page.
+        // Do not mask auth/network errors.
+        if (!(error instanceof Error) || !error.message.includes("[10000]")) throw error;
+        lastError = error;
+        break;
+      }
+      for (const n of nodes) {
+        const priceMin = Number(n["priceMin"] ?? 0);
+        const priceMax = Number(n["priceMax"] ?? priceMin);
+        const commissionRate = Number(n["commissionRate"] ?? 0);
+        const product: ShopeeProductNode = {
+          itemId: String(n["itemId"] ?? ""),
+          shopId: String(n["shopId"] ?? ""),
+          productName: String(n["productName"] ?? "").trim(),
+          priceMin,
+          priceMax,
+          commissionRate,
+          commission: Number(n["commission"] ?? priceMin * commissionRate),
+          sales: Number(n["sales"] ?? 0),
+          ratingStar: Number(n["ratingStar"] ?? 0),
+          imageUrl: String(n["imageUrl"] ?? ""),
+          productLink: String(n["productLink"] ?? ""),
+          offerLink: String(n["offerLink"] ?? ""),
+          category,
+        };
+        if (product.itemId && product.productName && product.priceMin > 0 && !byId.has(product.itemId)) {
+          byId.set(product.itemId, product);
+        }
+      }
+      if (nodes.length < limit) break;
     }
   }
-  if (nodes.length === 0 && lastError) throw lastError;
-  return nodes
-    .map((n) => {
-      const priceMin = Number(n["priceMin"] ?? 0);
-      const priceMax = Number(n["priceMax"] ?? priceMin);
-      const commissionRate = Number(n["commissionRate"] ?? 0);
-      const commission = Number(n["commission"] ?? priceMin * commissionRate);
-      return {
-        itemId: String(n["itemId"] ?? ""),
-        shopId: String(n["shopId"] ?? ""),
-        productName: String(n["productName"] ?? "").trim(),
-        priceMin,
-        priceMax,
-        commissionRate,
-        commission,
-        sales: Number(n["sales"] ?? 0),
-        ratingStar: Number(n["ratingStar"] ?? 0),
-        imageUrl: String(n["imageUrl"] ?? ""),
-        productLink: String(n["productLink"] ?? ""),
-        offerLink: String(n["offerLink"] ?? ""),
-        category,
-      };
-    })
-    .filter((p) => p.itemId.length > 0 && p.productName.length > 0 && p.priceMin > 0);
+  if (successes === 0 && lastError) throw lastError;
+  return [...byId.values()];
 }
 
 function shortLinkMutation(originUrl: string, subIds: string[]): string {
@@ -281,6 +288,6 @@ export function assignSlotAndTemplate(index: number): {
   };
 }
 
-export function scoreCandidate(product: ShopeeProductNode): number {
-  return computeProductScore(product.priceMin, product.commissionRate, product.sales, product.ratingStar);
+export function scoreCandidate(product: ShopeeProductNode, velocityPerDay = 0, conversionBonus = 0): number {
+  return computeProductScore(product.priceMin, product.commissionRate, product.sales, product.ratingStar, velocityPerDay, conversionBonus);
 }
