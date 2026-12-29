@@ -61,7 +61,7 @@ describe("Shopee inline GraphQL requests", () => {
   it("tries another term in the same category after Shopee error 10000", async () => {
     vi.mocked(fetch).mockResolvedValueOnce(Response.json({ errors: [{ message: "error [10000]: System Error" }] }));
     const products = await fetchShopeeCategoryProducts("Casa/Decoração");
-    expect(fetch).toHaveBeenCalledTimes(8);
+    expect(vi.mocked(fetch).mock.calls.length).toBeGreaterThanOrEqual(8);
     expect(requests.join(" ")).toContain("luminaria led casa");
     expect(products[0]?.category).toBe("Casa/Decoração");
   });
@@ -89,7 +89,7 @@ describe("Shopee inline GraphQL requests", () => {
     expect(conversions[0]?.itemId).toBe("123");
   });
 });
-import { computeProductScore, isBaitPrice, selectDailyCandidates } from "../lib/shopee-types";
+import { computeProductScore, demonstrabilityScore, isBaitPrice, keywordsForCategory, saturationPenaltyFor, seasonalKeywordsFor, selectDailyCandidates } from "../lib/shopee-types";
 
 describe("seleção de produtos", () => {
   it("pontuação premia venda e faixa de preço, não só preço alto", () => {
@@ -114,5 +114,53 @@ describe("seleção de produtos", () => {
     expect(sel.find((x) => x.selection_type === "trending")?.product.itemId).toBe("5");
     const semAlta = selectDailyCandidates(pool.slice(0, 4), [["Casa/Decoração", 5]], 3, 2, 2);
     expect(semAlta.every((x) => x.selection_type === "score")).toBe(true);
+  });
+});
+
+describe("busca por época, concorrência e demonstração sem rosto", () => {
+  it("dezembro traz verão e volta às aulas; junho traz inverno", () => {
+    const dez = keywordsForCategory("Casa/Decoração", new Date(2026, 11, 29));
+    expect(dez.join(" ")).toContain("piscina");
+    expect(dez.join(" ")).toContain("ventilador");
+    expect(seasonalKeywordsFor("Moda Feminina", new Date(2027, 0, 5)).join(" ")).toContain("mochila escolar");
+    expect(seasonalKeywordsFor("Casa/Decoração", new Date(2026, 5, 10)).join(" ")).toContain("aquecedor");
+  });
+
+  it("penaliza item genérico repetido em muitas lojas", () => {
+    const pool = [
+      { itemId: "1", shopId: "a", productName: "Vestido Longo Ribana Canelada Feminino" },
+      { itemId: "2", shopId: "b", productName: "Vestido Longo Ribana Canelada Feminino Preto" },
+      { itemId: "3", shopId: "c", productName: "Vestido Longo Ribana Canelada Feminino Marrom" },
+      { itemId: "4", shopId: "d", productName: "Organizador de Cozinha Giratório Inox" },
+    ];
+    expect(saturationPenaltyFor(pool[0]!, pool)).toBeGreaterThan(0);
+    expect(saturationPenaltyFor(pool[3]!, pool)).toBe(0);
+    const saturado = computeProductScore(40, 0.1, 20000, 4.9, 0, 0, { saturationPenalty: 15 });
+    expect(saturado).toBeLessThan(computeProductScore(40, 0.1, 20000, 4.9));
+  });
+
+  it("bônus para demonstrar com mãos, penalidade para exigir modelo", () => {
+    expect(demonstrabilityScore("Sanduicheira Elétrica Grill Antiaderente", "Eletrodomésticos")).toBeGreaterThan(0);
+    expect(demonstrabilityScore("Vestido Longo Feminino Festa", "Moda Feminina")).toBeLessThan(0);
+  });
+
+  it("fila diversa: teto por categoria e sem título repetido", () => {
+    const mk = (id: string, cat: string, score: number, name: string) => ({
+      itemId: id, shopId: `loja${id}`, category: cat, score, velocityPerDay: 0, newSales: 0, productName: name,
+    });
+    const pool = [
+      mk("1", "Moda Feminina", 99, "Vestido Longo Ribana Canelada"),
+      mk("2", "Moda Feminina", 98, "Vestido Longo Ribana Canelada Preto"),
+      mk("3", "Moda Feminina", 97, "Bolsa Feminina Transversal Couro"),
+      mk("4", "Moda Feminina", 96, "Mochila Feminina Escolar Grande"),
+      mk("5", "Casa/Decoração", 90, "Organizador Cozinha Giratório"),
+      mk("6", "Pet", 89, "Fonte Água Gato Automática"),
+      mk("7", "Eletrodomésticos", 88, "Mini Processador Elétrico Portátil"),
+      mk("8", "Beleza", 87, "Escova Secadora Cabelo"),
+      mk("9", "Saúde", 86, "Massageador Portátil Elétrico"),
+    ];
+    const sel = selectDailyCandidates(pool, [["Moda Feminina", 9], ["Casa/Decoração", 9]], 6, 0, 2);
+    expect(sel.filter((x) => x.product.category === "Moda Feminina").length).toBeLessThanOrEqual(2);
+    expect(sel).toHaveLength(6);
   });
 });

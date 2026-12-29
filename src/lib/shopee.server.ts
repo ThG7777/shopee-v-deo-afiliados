@@ -1,10 +1,13 @@
 import {
-  CATEGORY_KEYWORDS,
   CATEGORY_SLUGS,
   MUSIC_TRACKS,
   TIME_SLOTS,
   VIDEO_TEMPLATES,
   computeProductScore,
+  demonstrabilityScore,
+  keywordsForCategory,
+  seasonalKeywordsFor,
+  type ScoreSignals,
   type MusicTrackId,
   type TimeSlotId,
   type VideoTemplateId,
@@ -95,8 +98,8 @@ query ProductOfferV2 {
 `;
 }
 
-export async function fetchShopeeCategoryProducts(category: string, limit = 20): Promise<ShopeeProductNode[]> {
-  const keywords = CATEGORY_KEYWORDS[category] ?? [category];
+export async function fetchShopeeCategoryProducts(category: string, limit = 20, date = new Date()): Promise<ShopeeProductNode[]> {
+  const keywords = keywordsForCategory(category, date);
   const byId = new Map<string, ShopeeProductNode>();
   let lastError: unknown;
   let successes = 0;
@@ -288,6 +291,20 @@ export function assignSlotAndTemplate(index: number): {
   };
 }
 
-export function scoreCandidate(product: ShopeeProductNode, velocityPerDay = 0, conversionBonus = 0): number {
-  return computeProductScore(product.priceMin, product.commissionRate, product.sales, product.ratingStar, velocityPerDay, conversionBonus);
+export function scoreCandidate(
+  product: ShopeeProductNode,
+  velocityPerDay = 0,
+  conversionBonus = 0,
+  saturationPenalty = 0,
+  date = new Date(),
+): number {
+  const seasonal = seasonalKeywordsFor(product.category, date);
+  const name = product.productName.toLowerCase();
+  const seasonalBoost = seasonal.some((k) => k.split(" ").some((w) => w.length > 4 && name.includes(w))) ? 8 : 0;
+  const signals: ScoreSignals = {
+    saturationPenalty,
+    demonstrability: demonstrabilityScore(product.productName, product.category),
+    seasonalBoost,
+  };
+  return computeProductScore(product.priceMin, product.commissionRate, product.sales, product.ratingStar, velocityPerDay, conversionBonus, signals);
 }

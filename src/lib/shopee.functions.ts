@@ -6,6 +6,7 @@ import {
   CATEGORY_SLUGS,
   DEFAULT_CATEGORY_MIX,
   isBaitPrice,
+  saturationPenaltyFor,
   selectDailyCandidates,
   type QueueItemDTO,
   type SelectionRulesDTO,
@@ -237,12 +238,16 @@ export const generateDailyQueue = createServerFn({ method: "POST" })
         const velocityPerDay = prev ? newSales / days : 0;
         allCandidates.push({
           ...p,
-          score: scoreCandidate(p, velocityPerDay, conversionBonusByCategory.get(p.category) ?? 0),
+          score: 0,
           velocity: velocityPerDay,
           velocityPerDay,
           newSales,
         });
       }
+    }
+
+    for (const p of allCandidates) {
+      p.score = scoreCandidate(p, p.velocityPerDay, conversionBonusByCategory.get(p.category) ?? 0, saturationPenaltyFor(p, allCandidates));
     }
 
     for (let i = 0; i < allCandidates.length; i += 500) {
